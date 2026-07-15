@@ -3,8 +3,6 @@ import {
   Sparkles,
   ArrowRight,
   Shield,
-  MessageSquare,
-  Zap,
   CheckCircle,
   HelpCircle,
   Smartphone,

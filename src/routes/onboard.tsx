@@ -1,12 +1,11 @@
 import { useState, useEffect } from 'react'
-import { createFileRoute, useNavigate, Link } from '@tanstack/react-router'
+import { createFileRoute, Link } from '@tanstack/react-router'
 import {
   Sparkles,
   ArrowRight,
   ArrowLeft,
   CheckCircle2,
   AlertCircle,
-  HelpCircle,
   Clock,
   Phone,
   Building,
@@ -37,7 +36,6 @@ interface PendingBusiness extends Omit<OnboardPayload, 'whatsapp_phone_number_id
 }
 
 function OnboardWizard() {
-  const navigate = useNavigate()
   const [step, setStep] = useState<FormStep>('basics')
   const [loading, setLoading] = useState(false)
   const [apiError, setApiError] = useState<string | null>(null)

@@ -5,21 +5,22 @@ import {
   Clock,
   CheckCircle2,
   AlertCircle,
-  Building,
   User,
   Phone,
-  ArrowRight,
   Settings,
   Plus,
   RefreshCw,
   Search,
   Check,
   ChevronRight,
-  Info,
-  Trash2
+  Trash2,
+  LogOut
 } from 'lucide-react'
 import { onboardBusiness } from '../server/onboard'
 import type { OnboardPayload } from '../types/onboard'
+import { supabase } from '../utils/supabase'
+import type { User as SupabaseUser } from '@supabase/supabase-js'
+import AdminAuthGate from '../components/AdminAuthGate'
 
 export const Route = createFileRoute('/admin')({
   component: AdminDashboard,
@@ -49,6 +50,8 @@ interface OnboardedBusiness {
 }
 
 function AdminDashboard() {
+  const [user, setUser] = useState<SupabaseUser | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
   const [pending, setPending] = useState<PendingBusiness[]>([])
   const [onboarded, setOnboarded] = useState<OnboardedBusiness[]>([])
   const [searchTerm, setSearchTerm] = useState('')
@@ -70,6 +73,18 @@ function AdminDashboard() {
 
   // Load lists from localStorage on mount
   useEffect(() => {
+    // Check initial session
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setUser(session?.user ?? null)
+      setAuthLoading(false)
+    })
+
+    // Listen for auth changes
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+      setAuthLoading(false)
+    })
+
     loadLists()
     
     // Load default admin credentials
@@ -80,6 +95,10 @@ function AdminDashboard() {
     setMetaPhoneId(savedPhoneId)
     setMetaDisplayNum(savedDisplayNum)
     setMetaToken(savedToken)
+
+    return () => {
+      subscription.unsubscribe()
+    }
   }, [])
 
   const loadLists = () => {
@@ -227,6 +246,29 @@ function AdminDashboard() {
       b.owner_phone.includes(searchTerm)
   )
 
+  if (authLoading) {
+    return (
+      <main className="page-wrap px-4 py-8 sm:py-12 flex items-center justify-center min-h-[50vh]">
+        <div className="text-center">
+          <RefreshCw className="h-8 w-8 animate-spin text-[var(--lagoon)] mx-auto mb-4" />
+          <p className="text-sm text-[var(--sea-ink-soft)] font-medium">Verifying admin session...</p>
+        </div>
+      </main>
+    )
+  }
+
+  if (!user) {
+    return (
+      <main className="page-wrap px-4 py-8 sm:py-12">
+        <AdminAuthGate onAuthSuccess={() => {
+          supabase.auth.getSession().then(({ data: { session } }) => {
+            setUser(session?.user ?? null)
+          })
+        }} />
+      </main>
+    )
+  }
+
   return (
     <main className="page-wrap px-4 py-8 sm:py-12">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
@@ -254,6 +296,17 @@ function AdminDashboard() {
           >
             <Plus className="h-4 w-4" /> Register New Business
           </Link>
+
+          <button
+            onClick={async () => {
+              if (confirm('Are you sure you want to sign out?')) {
+                await supabase.auth.signOut()
+              }
+            }}
+            className="demo-button demo-button-secondary border-red-200 hover:bg-red-50 text-red-600 dark:border-red-900/30 dark:hover:bg-red-950/20 dark:text-red-400"
+          >
+            <LogOut className="h-4 w-4" /> Sign Out
+          </button>
         </div>
       </div>
 
