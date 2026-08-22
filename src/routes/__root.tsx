@@ -1,4 +1,4 @@
-import { HeadContent, Scripts, createRootRoute } from '@tanstack/react-router'
+import { HeadContent, Scripts, createRootRoute, useLocation } from '@tanstack/react-router'
 import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
 import { TanStackDevtools } from '@tanstack/react-devtools'
 import Footer from '../components/Footer'
@@ -37,6 +37,9 @@ export const Route = createRootRoute({
 })
 
 function RootDocument({ children }: { children: React.ReactNode }) {
+  const location = useLocation()
+  const isHome = location.pathname === '/'
+
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
@@ -44,9 +47,9 @@ function RootDocument({ children }: { children: React.ReactNode }) {
         <HeadContent />
       </head>
       <body className="font-sans antialiased [overflow-wrap:anywhere] selection:bg-[rgba(0,145,255,0.24)]">
-        <Header />
+        {!isHome && <Header />}
         {children}
-        <Footer />
+        {!isHome && <Footer />}
         <TanStackDevtools
           config={{
             position: 'bottom-right',

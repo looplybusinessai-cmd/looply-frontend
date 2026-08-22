@@ -64,6 +64,7 @@ function AdminDashboard() {
   const [saveInBrowser, setSaveInBrowser] = useState(true)
 
   // Loading and Error States
+  const [dataLoading, setDataLoading] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [submitSuccess, setSubmitSuccess] = useState<string | null>(null)
@@ -101,18 +102,58 @@ function AdminDashboard() {
     }
   }, [])
 
-  const loadLists = () => {
+  const loadLists = async () => {
     try {
-      const pendingData = localStorage.getItem('looply_pending_businesses')
-      const onboardedData = localStorage.getItem('looply_onboarded_businesses')
-
-      if (pendingData) setPending(JSON.parse(pendingData))
-      else setPending([])
-
-      if (onboardedData) setOnboarded(JSON.parse(onboardedData))
-      else setOnboarded([])
+      setDataLoading(true)
+      
+      // Query businesses joined with their settings from Supabase
+      const { data: businesses, error: bizError } = await supabase
+        .from('businesses')
+        .select('*, business_settings(*)')
+        .order('created_at', { ascending: false })
+        
+      if (bizError) throw bizError
+      
+      const pendingList: PendingBusiness[] = []
+      const onboardedList: OnboardedBusiness[] = []
+      
+      for (const biz of (businesses || [])) {
+        const isLive = biz.whatsapp_phone_number_id && biz.meta_access_token
+        
+        const settings = biz.business_settings?.[0] || {}
+        
+        if (isLive) {
+          onboardedList.push({
+            id: biz.id,
+            business_name: biz.name || 'Unnamed Business',
+            owner_name: biz.owner_name || 'N/A',
+            owner_phone: biz.owner_phone || 'N/A',
+            industry: biz.industry || 'Other',
+            onboarded_at: biz.created_at,
+          })
+        } else {
+          pendingList.push({
+            id: biz.id,
+            business_name: biz.name || 'Unnamed Business',
+            owner_name: biz.owner_name || 'N/A',
+            owner_phone: biz.owner_phone || 'N/A',
+            industry: biz.industry || 'Other',
+            business_description: settings.business_description || '',
+            services: settings.services || '',
+            pricing: settings.pricing || '',
+            tone: settings.tone || 'Friendly, warm, bilingual Urdu/English',
+            working_hours: settings.working_hours || '',
+            created_at: biz.created_at,
+          })
+        }
+      }
+      
+      setPending(pendingList)
+      setOnboarded(onboardedList)
     } catch (e) {
-      console.error('Failed to load businesses from localStorage', e)
+      console.error('Failed to load businesses from Supabase', e)
+    } finally {
+      setDataLoading(false)
     }
   }
 
@@ -170,24 +211,23 @@ function AdminDashboard() {
       if (res.success) {
         setSubmitSuccess(`Success! Activated with business_id: ${res.business_id}`)
         
-        // Remove from pending
-        const updatedPending = pending.filter((p) => p.id !== activeBusiness.id)
-        localStorage.setItem('looply_pending_businesses', JSON.stringify(updatedPending))
-        
-        // Add to onboarded
-        const newOnboarded: OnboardedBusiness = {
-          id: res.business_id || Math.random().toString(),
-          business_name: activeBusiness.business_name,
-          owner_name: activeBusiness.owner_name,
-          owner_phone: activeBusiness.owner_phone,
-          industry: activeBusiness.industry,
-          onboarded_at: new Date().toISOString(),
-        }
-        const updatedOnboarded = [newOnboarded, ...onboarded]
-        localStorage.setItem('looply_onboarded_businesses', JSON.stringify(updatedOnboarded))
+        // Update Meta details in Supabase database
+        const { error: updateError } = await supabase
+          .from('businesses')
+          .update({
+            whatsapp_phone_number_id: metaPhoneId,
+            whatsapp_display_number: metaDisplayNum || null,
+            meta_access_token: metaToken,
+          })
+          .eq('id', activeBusiness.id)
 
-        // Reload data
-        loadLists()
+        if (updateError) {
+          console.error('Failed to update business in Supabase:', updateError)
+          setSubmitError(`Warning: Webhook triggered successfully, but failed to save credentials in database: ${updateError.message}`)
+        }
+
+        // Reload data from database
+        await loadLists()
         
         // Close modal after brief delay
         setTimeout(() => {
@@ -213,21 +253,53 @@ function AdminDashboard() {
     }
   }
 
-  // Delete a pending business record
-  const handleDeletePending = (id: string) => {
-    if (confirm('Are you sure you want to delete this pending activation record?')) {
-      const updated = pending.filter((p) => p.id !== id)
-      localStorage.setItem('looply_pending_businesses', JSON.stringify(updated))
-      loadLists()
+  // Delete a pending business record from database
+  const handleDeletePending = async (id: string) => {
+    if (confirm('Are you sure you want to delete this business record from the database? This will delete both the business and its settings.')) {
+      try {
+        setDataLoading(true)
+        // Delete dependent settings first
+        const { error: sError } = await supabase
+          .from('business_settings')
+          .delete()
+          .eq('business_id', id)
+        if (sError) throw sError
+
+        // Delete business
+        const { error: bError } = await supabase
+          .from('businesses')
+          .delete()
+          .eq('id', id)
+        if (bError) throw bError
+
+        await loadLists()
+      } catch (err: any) {
+        alert(`Failed to delete record: ${err.message}`)
+      } finally {
+        setDataLoading(false)
+      }
     }
   }
 
-  // Clear all databases
-  const handleClearAll = () => {
-    if (confirm('CRITICAL: Are you sure you want to wipe all local records (pending & onboarded)? This does not delete them from the Looply backend.')) {
-      localStorage.removeItem('looply_pending_businesses')
-      localStorage.removeItem('looply_onboarded_businesses')
-      loadLists()
+  // Clear all database records
+  const handleClearAll = async () => {
+    if (confirm('CRITICAL: Are you sure you want to wipe all records (pending & onboarded) from the database? This does not delete them from the Looply backend.')) {
+      try {
+        setDataLoading(true)
+        // Delete all settings
+        const { error: sError } = await supabase.from('business_settings').delete().neq('id', '00000000-0000-0000-0000-000000000000')
+        if (sError) throw sError
+        
+        // Delete all businesses
+        const { error: bError } = await supabase.from('businesses').delete().neq('id', '00000000-0000-0000-0000-000000000000')
+        if (bError) throw bError
+
+        await loadLists()
+      } catch (err: any) {
+        alert(`Failed to wipe database: ${err.message}`)
+      } finally {
+        setDataLoading(false)
+      }
     }
   }
 
@@ -427,10 +499,11 @@ function AdminDashboard() {
             </h2>
             <button
               onClick={loadLists}
+              disabled={dataLoading}
               title="Refresh lists"
-              className="text-[var(--sea-ink-soft)] hover:text-[var(--sea-ink)] bg-transparent border-0 cursor-pointer p-1"
+              className="text-[var(--sea-ink-soft)] hover:text-[var(--sea-ink)] bg-transparent border-0 cursor-pointer p-1 disabled:opacity-50"
             >
-              <RefreshCw className="h-4 w-4" />
+              <RefreshCw className={`h-4 w-4 ${dataLoading ? 'animate-spin' : ''}`} />
             </button>
           </div>
 

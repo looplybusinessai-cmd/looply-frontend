@@ -14,11 +14,16 @@ import {
   Check,
   ChevronDown,
   Info,
-  MessageSquare
+  MessageSquare,
+  RefreshCw,
+  LogOut
 } from 'lucide-react'
 import { onboardBusiness } from '../server/onboard'
 import type { OnboardPayload } from '../types/onboard'
-import { validateInternationalPhoneNumber } from '../utils/phone'
+import { validateInternationalPhoneNumber, sanitizeAndFormatPhoneNumber } from '../utils/phone'
+import { supabase } from '../utils/supabase'
+import type { User as SupabaseUser } from '@supabase/supabase-js'
+import UserAuthGate from '../components/UserAuthGate'
 
 export const Route = createFileRoute('/onboard')({
   component: OnboardWizard,
@@ -36,6 +41,8 @@ interface PendingBusiness extends Omit<OnboardPayload, 'whatsapp_phone_number_id
 }
 
 function OnboardWizard() {
+  const [user, setUser] = useState<SupabaseUser | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
   const [step, setStep] = useState<FormStep>('basics')
   const [loading, setLoading] = useState(false)
   const [apiError, setApiError] = useState<string | null>(null)
@@ -64,8 +71,20 @@ function OnboardWizard() {
   // Validation Errors State
   const [errors, setErrors] = useState<Record<string, string>>({})
 
-  // Load saved Admin credentials from localStorage on mount
+  // Load saved Admin credentials & setup auth on mount
   useEffect(() => {
+    // Check initial session
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      setUser(session?.user ?? null)
+      setAuthLoading(false)
+    })
+
+    // Listen for auth changes
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user ?? null)
+      setAuthLoading(false)
+    })
+
     try {
       const savedNumberId = localStorage.getItem('looply_admin_phone_id')
       const savedDisplayNum = localStorage.getItem('looply_admin_display_num')
@@ -84,6 +103,10 @@ function OnboardWizard() {
     } catch (e) {
       console.error('Failed to load admin settings from localStorage', e)
     }
+
+    return () => {
+      subscription.unsubscribe()
+    }
   }, [])
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
@@ -96,6 +119,13 @@ function OnboardWizard() {
         return next
       })
     }
+  }
+
+  const handlePhoneBlur = () => {
+    setFormData((prev) => {
+      const sanitized = sanitizeAndFormatPhoneNumber(prev.owner_phone)
+      return { ...prev, owner_phone: sanitized }
+    })
   }
 
   const handleToneSelect = (toneValue: string) => {
@@ -120,6 +150,11 @@ function OnboardWizard() {
 
   // Validation for Step 1 (Basics)
   const validateStep1 = () => {
+    const sanitizedPhone = sanitizeAndFormatPhoneNumber(formData.owner_phone)
+    if (sanitizedPhone !== formData.owner_phone) {
+      setFormData((prev) => ({ ...prev, owner_phone: sanitizedPhone }))
+    }
+
     const newErrors: Record<string, string> = {}
     if (!formData.business_name.trim()) {
       newErrors.business_name = 'Business name is required'
@@ -131,9 +166,10 @@ function OnboardWizard() {
       newErrors.owner_name = 'Your name is required'
     }
 
-    if (!formData.owner_phone.trim()) {
+    const phoneToValidate = sanitizedPhone || formData.owner_phone
+    if (!phoneToValidate.trim()) {
       newErrors.owner_phone = 'WhatsApp number is required'
-    } else if (!validateInternationalPhoneNumber(formData.owner_phone)) {
+    } else if (!validateInternationalPhoneNumber(phoneToValidate)) {
       newErrors.owner_phone = 'Please enter a valid international format (e.g. +923215574715)'
     }
 
@@ -151,6 +187,112 @@ function OnboardWizard() {
   const handlePrevStep = () => {
     setStep('basics')
     setApiError(null)
+  }
+
+  const saveToSupabase = async () => {
+    if (!user) throw new Error('Not authenticated')
+
+    // 1. Save business details
+    // Check if record exists first to run insert vs update
+    const { data: existingBiz, error: bizSelectError } = await supabase
+      .from('businesses')
+      .select('id')
+      .eq('id', user.id)
+      .maybeSingle()
+
+    if (bizSelectError) {
+      console.error('Error checking existing business:', bizSelectError)
+    }
+
+    let bizError;
+    const businessPayload = {
+      name: formData.business_name,
+      owner_name: formData.owner_name,
+      owner_phone: formData.owner_phone,
+      industry: formData.industry,
+      whatsapp_phone_number_id: formData.whatsapp_phone_number_id.trim() || null,
+      whatsapp_display_number: formData.whatsapp_display_number.trim() || null,
+      meta_access_token: formData.meta_access_token.trim() || null,
+    }
+
+    if (existingBiz) {
+      // Update existing record
+      const { error } = await supabase
+        .from('businesses')
+        .update(businessPayload)
+        .eq('id', user.id)
+      bizError = error
+    } else {
+      // Insert new record
+      const { error } = await supabase
+        .from('businesses')
+        .insert({
+          id: user.id,
+          ...businessPayload,
+        })
+      bizError = error
+    }
+
+    if (bizError) {
+      console.error('Error saving business to Supabase:', {
+        message: bizError.message,
+        code: bizError.code,
+        details: bizError.details,
+        hint: bizError.hint
+      })
+      throw new Error(`${bizError.message} (Code: ${bizError.code}). Please ensure that the Supabase RLS INSERT policy is configured correctly for the authenticated role.`)
+    }
+
+    // 2. Upsert business settings
+    // Select first to find if a settings record exists
+    const { data: settingsRow, error: settingsSelectError } = await supabase
+      .from('business_settings')
+      .select('id')
+      .eq('business_id', user.id)
+      .maybeSingle()
+
+    if (settingsSelectError) {
+      console.error('Error checking business settings:', settingsSelectError)
+      throw new Error(settingsSelectError.message)
+    }
+
+    const settingsPayload = {
+      business_id: user.id,
+      business_description: formData.business_description || null,
+      services: formData.services || null,
+      pricing: formData.pricing || null,
+      tone: formData.tone || null,
+      working_hours: formData.working_hours || null,
+    }
+
+    if (settingsRow) {
+      const { error: updateError } = await supabase
+        .from('business_settings')
+        .update(settingsPayload)
+        .eq('id', settingsRow.id)
+      if (updateError) {
+        console.error('Error updating business settings:', {
+          message: updateError.message,
+          code: updateError.code,
+          details: updateError.details,
+          hint: updateError.hint
+        })
+        throw new Error(`${updateError.message} (Code: ${updateError.code}).`)
+      }
+    } else {
+      const { error: insertError } = await supabase
+        .from('business_settings')
+        .insert(settingsPayload)
+      if (insertError) {
+        console.error('Error inserting business settings:', {
+          message: insertError.message,
+          code: insertError.code,
+          details: insertError.details,
+          hint: insertError.hint
+        })
+        throw new Error(`${insertError.message} (Code: ${insertError.code}).`)
+      }
+    }
   }
 
   // Main Submit Handler
@@ -182,22 +324,24 @@ function OnboardWizard() {
       return
     }
 
-    if (hasAdminDetails) {
-      // Option 1: Trigger secure API call immediately
-      setLoading(true)
+    setLoading(true)
 
-      // Save admin credentials to localStorage if selected
-      if (saveAdminInBrowser) {
-        localStorage.setItem('looply_admin_phone_id', formData.whatsapp_phone_number_id)
-        localStorage.setItem('looply_admin_display_num', formData.whatsapp_display_number)
-        localStorage.setItem('looply_admin_token', formData.meta_access_token)
-      } else {
-        localStorage.removeItem('looply_admin_phone_id')
-        localStorage.removeItem('looply_admin_display_num')
-        localStorage.removeItem('looply_admin_token')
-      }
+    try {
+      // Save details to Supabase (Pending state if hasAdminDetails is false)
+      await saveToSupabase()
 
-      try {
+      if (hasAdminDetails) {
+        // Option 1: Trigger secure API call immediately
+        if (saveAdminInBrowser) {
+          localStorage.setItem('looply_admin_phone_id', formData.whatsapp_phone_number_id)
+          localStorage.setItem('looply_admin_display_num', formData.whatsapp_display_number)
+          localStorage.setItem('looply_admin_token', formData.meta_access_token)
+        } else {
+          localStorage.removeItem('looply_admin_phone_id')
+          localStorage.removeItem('looply_admin_display_num')
+          localStorage.removeItem('looply_admin_token')
+        }
+
         const payload: OnboardPayload = {
           business_name: formData.business_name,
           owner_name: formData.owner_name,
@@ -217,29 +361,13 @@ function OnboardWizard() {
 
         if (res.success) {
           setSuccessData({
-            businessId: res.business_id,
+            businessId: res.business_id || user?.id,
             message: res.message,
           })
-          
-          // Save to local onboarded list
-          const onboardedList = JSON.parse(localStorage.getItem('looply_onboarded_businesses') || '[]')
-          const newOnboarded = {
-            id: res.business_id || Math.random().toString(),
-            business_name: formData.business_name,
-            owner_name: formData.owner_name,
-            owner_phone: formData.owner_phone,
-            industry: formData.industry,
-            onboarded_at: new Date().toISOString(),
-          }
-          localStorage.setItem('looply_onboarded_businesses', JSON.stringify([newOnboarded, ...onboardedList]))
-
           setStep('success')
         } else {
-          // Handle specific errors
           if (res.error === 'Timeout' || res.error === 'NetworkError') {
-            // Handle timeout edge case: "We've saved your details — our team will finish your setup shortly"
-            // We save it as pending
-            saveAsPending()
+            // Webhook timed out but details were already saved to Supabase! Show fallback
             setStep('fallback')
           } else if (res.error?.toLowerCase().includes('already connected') || res.error?.toLowerCase().includes('duplicate')) {
             setApiError('This WhatsApp number is already connected to Looply.')
@@ -247,44 +375,18 @@ function OnboardWizard() {
             setApiError(res.error || 'An unexpected error occurred during activation. Please review your credentials.')
           }
         }
-      } catch (err) {
-        console.error('Submit error:', err)
-        // General fallback
-        saveAsPending()
+      } else {
+        // Option 2: Public customer workflow (saves details as pending)
         setStep('fallback')
-      } finally {
-        setLoading(false)
       }
-    } else {
-      // Option 2: Public customer workflow (saves details as pending for Looply's team to activate)
-      saveAsPending()
-      setStep('fallback')
+    } catch (err: any) {
+      console.error('Submit error:', err)
+      setApiError(err.message || 'An error occurred while saving your registration. Please try again.')
+    } finally {
+      setLoading(false)
     }
   }
 
-  const saveAsPending = () => {
-    try {
-      const pendingList = JSON.parse(localStorage.getItem('looply_pending_businesses') || '[]') as PendingBusiness[]
-      
-      const newPending: PendingBusiness = {
-        id: 'pending-' + Math.random().toString(36).substring(2, 11),
-        business_name: formData.business_name,
-        owner_name: formData.owner_name,
-        owner_phone: formData.owner_phone,
-        industry: formData.industry,
-        business_description: formData.business_description || undefined,
-        services: formData.services || undefined,
-        pricing: formData.pricing || undefined,
-        tone: formData.tone,
-        working_hours: formData.working_hours || undefined,
-        created_at: new Date().toISOString(),
-      }
-
-      localStorage.setItem('looply_pending_businesses', JSON.stringify([newPending, ...pendingList]))
-    } catch (e) {
-      console.error('Failed to save pending business details', e)
-    }
-  }
 
   // Restart onboarding wizard
   const handleReset = () => {
@@ -308,9 +410,47 @@ function OnboardWizard() {
     setStep('basics')
   }
 
+  if (authLoading) {
+    return (
+      <main className="page-wrap px-4 py-8 sm:py-12 flex items-center justify-center min-h-[50vh]">
+        <div className="text-center">
+          <RefreshCw className="h-8 w-8 animate-spin text-[var(--lagoon)] mx-auto mb-4" />
+          <p className="text-sm text-[var(--sea-ink-soft)] font-medium">Verifying session...</p>
+        </div>
+      </main>
+    )
+  }
+
+  if (!user) {
+    return (
+      <main className="page-wrap px-4 py-8 sm:py-12">
+        <UserAuthGate onAuthSuccess={() => {
+          supabase.auth.getSession().then(({ data: { session } }) => {
+            setUser(session?.user ?? null)
+          })
+        }} />
+      </main>
+    )
+  }
+
   return (
     <main className="page-wrap px-4 py-8 sm:py-12">
       <div className="mx-auto max-w-2xl">
+        <div className="flex justify-between items-center mb-6">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--sea-ink-soft)] m-0">
+            Business Dashboard
+          </h2>
+          <button
+            onClick={async () => {
+              if (confirm('Are you sure you want to sign out?')) {
+                await supabase.auth.signOut()
+              }
+            }}
+            className="demo-button demo-button-secondary text-xs flex items-center gap-1.5 py-1 px-3 border-red-200 hover:bg-red-50 text-red-600 dark:border-red-900/30 dark:hover:bg-red-950/20 dark:text-red-400"
+          >
+            <LogOut className="h-3.5 w-3.5" /> Sign Out ({user.email})
+          </button>
+        </div>
         
         {/* Progress Tracker (only visible in form stages) */}
         {(step === 'basics' || step === 'ai-settings') && (
@@ -423,6 +563,7 @@ function OnboardWizard() {
                         name="owner_phone"
                         value={formData.owner_phone}
                         onChange={handleChange}
+                        onBlur={handlePhoneBlur}
                         placeholder="e.g. +923215574715"
                         className="demo-input !pl-10"
                       />
